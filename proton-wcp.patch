@@ -1,0 +1,1539 @@
+diff --git a/extensions/gamehub/src/main/java/app/revanced/extension/gamehub/components/BhProtonSwap.java b/extensions/gamehub/src/main/java/app/revanced/extension/gamehub/components/BhProtonSwap.java
+new file mode 100644
+index 0000000..c481be9
+--- /dev/null
++++ b/extensions/gamehub/src/main/java/app/revanced/extension/gamehub/components/BhProtonSwap.java
+@@ -0,0 +1,1071 @@
++package app.revanced.extension.gamehub.components;
++
++import app.revanced.extension.gamehub.components.xz.XZInputStream;
++import app.revanced.extension.gamehub.components.zstd.ZstdInputStream;
++
++import java.io.BufferedInputStream;
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.FileOutputStream;
++import java.io.FilterInputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.io.RandomAccessFile;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.FileVisitResult;
++import java.nio.file.Files;
++import java.nio.file.LinkOption;
++import java.nio.file.Path;
++import java.nio.file.Paths;
++import java.nio.file.SimpleFileVisitor;
++import java.nio.file.StandardCopyOption;
++import java.nio.file.attribute.BasicFileAttributes;
++import java.util.ArrayList;
++import java.util.Arrays;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.zip.GZIPInputStream;
++
++/**
++ * Replaces the files of a Proton that GameHub has already installed
++ * ({@code <filesDir>/usr/opt/wine_<name>}) with the contents of a Winlator
++ * {@code .wcp} the user picked, and puts the original back on request.
++ *
++ * <p>Replacing instead of adding: GameHub 7's Wine/Proton picker is filled
++ * from the server list only, so a locally added entry would never be offered.
++ *
++ * <p>Besides the files themselves, the "shared base" Windows environments that
++ * GameHub built with the old Proton are moved aside, so it builds new ones with
++ * the new Proton — the same thing it does after its own Proton updates.
++ *
++ * <p>No Android imports, so it can be exercised on a plain JVM.
++ */
++final class BhProtonSwap {
++
++    /** Present inside a replaced install; holds the name of the WCP file. */
++    static final String MARKER = ".bh_proton_wcp";
++    private static final String WORK = "bh_proton";
++    private static final String INSTALL_META = ".winemu-installation.json";
++    private static final String SYSVSHM = "libandroid-sysvshm.so";
++    private static final String SHMEM = "libandroid-shmem.so";
++
++    private static final int MAX_ENTRIES = 60000;
++    private static final long MAX_TOTAL_BYTES = 4L << 30;
++    private static final long MIN_FREE_BYTES = 1200L << 20;
++
++    /** Files GameHub adds to its own Proton builds that community builds lack. */
++    private static final String[] GAMEHUB_WINE_FILES = {
++            "aarch64-windows/wineaaudio.drv",
++            "aarch64-windows/libarm64ecfex.dll",
++            "aarch64-windows/libwow64fex.dll",
++            "aarch64-windows/sharedgpures.sys",
++            "i386-windows/wineaaudio.drv",
++            "i386-windows/sharedgpures.sys",
++            "aarch64-unix/wineaaudio.so",
++            "aarch64-unix/libarm64ecfex.so",
++    };
++
++    private BhProtonSwap() {}
++
++    /** A message that can be shown to the user as it is. */
++    static final class Refused extends IOException {
++        Refused(String message) { super(message); }
++    }
++
++    static final class Install {
++        final String name;
++        /** File name of the WCP now in place, or null when the files are GameHub's own. */
++        final String wcp;
++        final boolean canRestore;
++
++        Install(String name, String wcp, boolean canRestore) {
++            this.name = name;
++            this.wcp = wcp;
++            this.canRestore = canRestore;
++        }
++    }
++
++    interface Progress {
++        void step(String message);
++        /** Bytes of the picked file consumed so far. */
++        void read(long bytes);
++    }
++
++    // ── Public operations ─────────────────────────────────────────────────
++
++    static synchronized List<Install> list(File filesDir) {
++        recoverAll(filesDir);
++        List<Install> out = new ArrayList<>();
++        File[] dirs = new File(filesDir, "usr/opt").listFiles();
++        if (dirs == null) return out;
++        Arrays.sort(dirs);
++        for (File d : dirs) {
++            // Same test GameHub uses to treat a wine_* folder as installed.
++            if (!isRealDir(d) || !new File(d, "arm64-v8a").isDirectory()) continue;
++            File marker = new File(d, MARKER);
++            String wcp = null;
++            if (marker.isFile()) {
++                try {
++                    wcp = readText(marker).trim();
++                } catch (IOException e) {
++                    wcp = "?";
++                }
++            }
++            boolean canRestore = wcp != null && isRealDir(work(filesDir, "backup", d.getName()));
++            out.add(new Install(d.getName(), wcp, canRestore));
++        }
++        return out;
++    }
++
++    /** The name GameHub shows: install folders are called {@code wine_<name>}. */
++    static String displayName(String folder) {
++        return folder.startsWith("wine_") ? folder.substring(5) : folder;
++    }
++
++    /** Wine/Proton packages GameHub has downloaded but not yet unpacked. */
++    static List<String> downloadedOnly(File filesDir) {
++        List<String> out = new ArrayList<>();
++        File[] dirs = new File(filesDir, "xj_winemu/xj_downloads/env").listFiles();
++        if (dirs == null) return out;
++        Arrays.sort(dirs);
++        for (File d : dirs) {
++            String lower = d.getName().toLowerCase(java.util.Locale.ROOT);
++            if (!lower.contains("proton") && !lower.contains("wine")) continue;
++            if (new File(filesDir, "usr/opt/wine_" + d.getName() + "/arm64-v8a").isDirectory()) continue;
++            out.add(d.getName());
++        }
++        return out;
++    }
++
++    /** Folder names only, for the user to send back when nothing is found. */
++    static String report(File filesDir) {
++        StringBuilder b = new StringBuilder("Klasör: ").append(filesDir.getPath()).append('\n');
++        for (String dir : new String[]{"usr", "usr/opt", "usr/home/containers",
++                "xj_winemu/xj_downloads", "xj_winemu/xj_downloads/env"}) {
++            File[] kids = new File(filesDir, dir).listFiles();
++            b.append('\n').append(dir).append(": ");
++            if (kids == null) {
++                b.append("yok\n");
++                continue;
++            }
++            b.append(kids.length).append(" öğe\n");
++            Arrays.sort(kids);
++            for (int i = 0; i < kids.length && i < 30; i++) {
++                File k = kids[i];
++                b.append("  ").append(k.getName());
++                if (Files.isSymbolicLink(k.toPath())) b.append(" (bağlantı)");
++                else if (k.isDirectory()) b.append('/');
++                if (dir.equals("usr/opt")) {
++                    b.append(" arm64=").append(new File(k, "arm64-v8a").isDirectory() ? "var" : "yok");
++                    b.append(" wine=").append(new File(k, "arm64-v8a/bin/wine").exists() ? "var" : "yok");
++                }
++                b.append('\n');
++            }
++        }
++        return b.toString();
++    }
++
++    /**
++     * Puts the WCP read from {@code in} in place of install {@code name}.
++     * Nothing in the install is touched until the package has been unpacked
++     * and checked. Returns warnings for the user (usually empty).
++     */
++    static synchronized List<String> install(File filesDir, String name, InputStream in,
++            String sourceName, Progress progress) throws IOException {
++        requirePlainName(name);
++        recoverAll(filesDir);
++        File target = new File(filesDir, "usr/opt/" + name);
++        if (!isRealDir(target) || !new File(target, "arm64-v8a").isDirectory()) {
++            throw new Refused("Seçilen Proton artık kurulu değil.");
++        }
++        if (filesDir.getUsableSpace() < MIN_FREE_BYTES) {
++            throw new Refused("Yeterli boş alan yok. En az 1,2 GB boş alan aç.");
++        }
++        boolean swapped = new File(target, MARKER).isFile();
++        File backup = work(filesDir, "backup", name);
++        // GameHub's extra files come from its own build, not from an earlier WCP.
++        File donor = swapped && isRealDir(backup) ? backup : target;
++        File staging = work(filesDir, "staging", name);
++        File fresh = work(filesDir, "new", name);
++        List<String> warnings = new ArrayList<>();
++        delete(staging);
++        delete(fresh);
++        try {
++            progress.step("Dosyalar açılıyor…");
++            try {
++                unpack(decompress(new Counting(in, progress)), staging);
++            } catch (Refused e) {
++                throw e;
++            } catch (IOException | RuntimeException e) {
++                if (filesDir.getUsableSpace() < (50L << 20)) throw new Refused("Depolama alanı doldu.");
++                if (String.valueOf(e.getMessage()).contains("Window size too large")) {
++                    // The bundled zstd decoder stops at the usual 8 MB window.
++                    throw new Refused("Bu dosya \"long/ultra\" zstd ile sıkıştırılmış; desteklenmiyor. "
++                            + "xz sıkıştırmalı ya da normal zstd .wcp kullan.");
++                }
++                throw new Refused("Dosya açılamadı; yarım inmiş veya bozuk olabilir. (" + e + ")");
++            }
++            progress.step("Paket kontrol ediliyor…");
++            Layout layout = layout(staging);
++            check(layout);
++            progress.step("GameHub dosyaları ekleniyor…");
++            assemble(layout, donor, filesDir, fresh, warnings);
++            writeText(new File(fresh, MARKER), sourceName == null ? "wcp" : sourceName);
++            progress.step("Proton değiştiriliyor…");
++            swap(filesDir, name, target, fresh, swapped);
++        } finally {
++            delete(staging);
++            delete(fresh);
++        }
++        try {
++            resetBases(filesDir, name, !swapped);
++        } catch (IOException | RuntimeException e) {
++            warnings.add("Eski Windows ortamı sıfırlanamadı. Oyun açılmazsa orijinali geri yükle.");
++        }
++        return warnings;
++    }
++
++    static synchronized void restore(File filesDir, String name) throws IOException {
++        requirePlainName(name);
++        recoverAll(filesDir);
++        File target = new File(filesDir, "usr/opt/" + name);
++        File backup = work(filesDir, "backup", name);
++        if (!isRealDir(backup)) throw new Refused("Bu Proton için yedek bulunamadı.");
++        if (target.isDirectory() && !new File(target, MARKER).isFile()) {
++            // GameHub has reinstalled it since: its files are already original.
++            delete(backup);
++            delete(work(filesDir, "bases", name));
++            return;
++        }
++        File old = work(filesDir, "old", name);
++        File pending = work(filesDir, "pending", name);
++        writeText(pending, "restore");
++        delete(old);
++        if (exists(target)) move(target, old);
++        try {
++            move(backup, target);
++        } catch (IOException e) {
++            if (exists(old)) move(old, target);
++            delete(pending);
++            throw e;
++        }
++        delete(old);
++        delete(pending);
++        restoreBases(filesDir, name);
++    }
++
++    // ── Swap and crash recovery ───────────────────────────────────────────
++
++    private static void swap(File filesDir, String name, File target, File fresh, boolean swapped)
++            throws IOException {
++        File backup = work(filesDir, "backup", name);
++        File old = work(filesDir, "old", name);
++        File pending = work(filesDir, "pending", name);
++        writeText(pending, "swap");
++        File aside;
++        if (swapped) {
++            delete(old);          // an earlier WCP: not worth keeping
++            aside = old;
++        } else {
++            delete(backup);       // stale: GameHub reinstalled since that backup
++            delete(work(filesDir, "bases", name));
++            aside = backup;
++        }
++        move(target, aside);
++        try {
++            move(fresh, target);
++        } catch (IOException e) {
++            move(aside, target);
++            delete(pending);
++            throw e;
++        }
++        delete(old);
++        delete(pending);
++    }
++
++    /** The app can be killed between two renames; put the install back if so. */
++    private static void recoverAll(File filesDir) {
++        File[] flags = new File(filesDir, WORK + "/pending").listFiles();
++        if (flags == null) return;
++        for (File flag : flags) {
++            String name = flag.getName();
++            File target = new File(filesDir, "usr/opt/" + name);
++            try {
++                if (!exists(target)) {
++                    File old = work(filesDir, "old", name);
++                    File backup = work(filesDir, "backup", name);
++                    if (isRealDir(old)) move(old, target);
++                    else if (isRealDir(backup)) move(backup, target);
++                }
++                delete(flag);
++            } catch (IOException ignored) {
++                // Flag stays; retried next time.
++            }
++        }
++    }
++
++    // ── Shared base environments ──────────────────────────────────────────
++
++    private static File registry(File filesDir) {
++        return new File(filesDir, "usr/home/containers/containers.json");
++    }
++
++    private static List<String> readRegistry(File filesDir) throws IOException {
++        List<String> out = new ArrayList<>();
++        File f = registry(filesDir);
++        if (!f.isFile()) return out;
++        Object json = parseJson(readText(f));
++        if (!(json instanceof List)) throw new IOException("unexpected container list");
++        for (Object o : (List<?>) json) {
++            if (o instanceof String) out.add((String) o);
++        }
++        return out;
++    }
++
++    private static void writeRegistry(File filesDir, List<String> paths) throws IOException {
++        StringBuilder b = new StringBuilder("[");
++        for (int i = 0; i < paths.size(); i++) {
++            if (i > 0) b.append(',');
++            b.append(quote(paths.get(i)));
++        }
++        b.append(']');
++        File f = registry(filesDir);
++        File tmp = new File(f.getParentFile(), f.getName() + ".bh_tmp");
++        writeText(tmp, b.toString());
++        move(tmp, f);
++    }
++
++    /** True when {@code path} is a shared base built with install {@code name}. */
++    private static boolean usesInstall(File filesDir, String path, String name) {
++        File base = new File(path);
++        if (!isRealDir(base) || !inside(filesDir, base)) return false;
++        try {
++            Object meta = parseJson(readText(new File(base, "metadata.json")));
++            if (!(meta instanceof Map)) return false;
++            Object wine = ((Map<?, ?>) meta).get("winePath");
++            return wine instanceof String && (wine + "/").contains("/usr/opt/" + name + "/");
++        } catch (IOException e) {
++            return false;
++        }
++    }
++
++    private static void resetBases(File filesDir, String name, boolean keep) throws IOException {
++        if (!registry(filesDir).isFile()) return;
++        File store = work(filesDir, "bases", name);
++        StringBuilder index = new StringBuilder();
++        List<String> left = new ArrayList<>();
++        boolean changed = false;
++        int n = 0;
++        for (String path : readRegistry(filesDir)) {
++            if (!usesInstall(filesDir, path, name)) {
++                left.add(path);
++                continue;
++            }
++            changed = true;
++            if (keep) {
++                File saved = new File(store, Integer.toString(n));
++                mkdirs(store);
++                index.append(n++).append('\t').append(path).append('\n');
++                writeText(new File(store, "index"), index.toString());
++                move(new File(path), saved);
++            } else {
++                delete(new File(path));
++            }
++        }
++        if (changed) writeRegistry(filesDir, left);
++    }
++
++    private static void restoreBases(File filesDir, String name) throws IOException {
++        List<String> left = new ArrayList<>();
++        for (String path : readRegistry(filesDir)) {
++            if (usesInstall(filesDir, path, name)) delete(new File(path)); // built by the WCP
++            else left.add(path);
++        }
++        File store = work(filesDir, "bases", name);
++        File index = new File(store, "index");
++        if (index.isFile()) {
++            for (String line : readText(index).split("\n")) {
++                int tab = line.indexOf('\t');
++                if (tab <= 0) continue;
++                File saved = new File(store, line.substring(0, tab));
++                File original = new File(line.substring(tab + 1));
++                // Another environment may have taken the path meanwhile; GameHub
++                // then simply builds a new one.
++                if (!isRealDir(saved) || exists(original) || !inside(filesDir, original)) continue;
++                mkdirs(original.getParentFile());
++                move(saved, original);
++                if (!left.contains(original.getPath())) left.add(original.getPath());
++            }
++        }
++        if (registry(filesDir).getParentFile().isDirectory()) writeRegistry(filesDir, left);
++        delete(store);
++    }
++
++    // ── Unpacking ─────────────────────────────────────────────────────────
++
++    private static InputStream decompress(InputStream raw) throws IOException {
++        BufferedInputStream in = new BufferedInputStream(raw, 1 << 16);
++        in.mark(1024);
++        byte[] head = new byte[263];
++        int n = fill(in, head, head.length);
++        in.reset();
++        if (n >= 4 && head[0] == 0x28 && head[1] == (byte) 0xB5 && head[2] == 0x2F && head[3] == (byte) 0xFD) {
++            return new BufferedInputStream(new ZstdInputStream(in), 1 << 16);
++        }
++        if (n >= 6 && head[0] == (byte) 0xFD && head[1] == '7' && head[2] == 'z' && head[3] == 'X'
++                && head[4] == 'Z' && head[5] == 0) {
++            return new BufferedInputStream(new XZInputStream(in), 1 << 16);
++        }
++        if (n >= 2 && head[0] == 0x1F && head[1] == (byte) 0x8B) {
++            return new BufferedInputStream(new GZIPInputStream(in, 1 << 16), 1 << 16);
++        }
++        if (n >= 263 && new String(head, 257, 5, StandardCharsets.US_ASCII).equals("ustar")) return in;
++        if (n >= 2 && head[0] == 'P' && head[1] == 'K') {
++            throw new Refused("Bu bir ZIP dosyası. İçindeki .wcp dosyasını çıkarıp onu seç.");
++        }
++        throw new Refused("Dosya tanınmadı. Bir .wcp dosyası seç.");
++    }
++
++    /** Minimal ustar / GNU / pax reader. Symlinks are created after all files. */
++    private static void unpack(InputStream in, File root) throws IOException {
++        mkdirs(root);
++        List<String[]> symlinks = new ArrayList<>();
++        List<String[]> hardlinks = new ArrayList<>();
++        byte[] h = new byte[512];
++        byte[] buf = new byte[1 << 16];
++        String longName = null;
++        String longLink = null;
++        Map<String, String> pax = null;
++        int entries = 0;
++        long total = 0;
++        while (true) {
++            int got = fill(in, h, 512);
++            if (got == 0 || allZero(h)) break;
++            if (got < 512) throw new Refused("Dosya yarım kalmış veya bozuk.");
++            long size = number(h, 124, 12);
++            char type = (char) (h[156] & 0xFF);
++            if (type == 'L' || type == 'K' || type == 'x' || type == 'g') {
++                byte[] data = small(in, size);
++                if (type == 'L') longName = cString(data, 0, data.length);
++                else if (type == 'K') longLink = cString(data, 0, data.length);
++                else if (type == 'x') pax = paxRecords(data);
++                continue;
++            }
++            String path = cString(h, 0, 100);
++            if (new String(h, 257, 6, StandardCharsets.US_ASCII).equals("ustar\0")) {
++                String prefix = cString(h, 345, 155);
++                if (!prefix.isEmpty()) path = prefix + "/" + path;
++            }
++            String link = cString(h, 157, 100);
++            if (longName != null) path = longName;
++            if (longLink != null) link = longLink;
++            if (pax != null) {
++                if (pax.containsKey("path")) path = pax.get("path");
++                if (pax.containsKey("linkpath")) link = pax.get("linkpath");
++                if (pax.containsKey("size")) size = Long.parseLong(pax.get("size"));
++            }
++            longName = null;
++            longLink = null;
++            pax = null;
++            if (++entries > MAX_ENTRIES || size < 0) throw new Refused("Paket beklenenden çok büyük.");
++            boolean regular = type == '0' || type == 0 || type == '7';
++            boolean directory = type == '5' || (regular && path.endsWith("/"));
++            String rel = safe(path);
++            if (rel == null) throw new Refused("Paket güvenli olmayan bir dosya yolu içeriyor.");
++            if (rel.isEmpty()) {
++                skip(in, padded(size), buf);
++                continue;
++            }
++            if (directory) {
++                mkdirs(new File(root, rel));
++                skip(in, padded(size), buf);
++            } else if (type == '2') {
++                symlinks.add(new String[]{rel, link});
++            } else if (type == '1') {
++                String source = safe(link);
++                if (source == null) throw new Refused("Paket güvenli olmayan bir bağlantı içeriyor.");
++                hardlinks.add(new String[]{rel, source});
++            } else if (regular && !isPrefixArchive(rel)) {
++                total += size;
++                if (total > MAX_TOTAL_BYTES) throw new Refused("Paket beklenenden çok büyük.");
++                File out = new File(root, rel);
++                mkdirs(out.getParentFile());
++                try (OutputStream os = new FileOutputStream(out)) {
++                    long left = size;
++                    while (left > 0) {
++                        int r = in.read(buf, 0, (int) Math.min(buf.length, left));
++                        if (r < 0) throw new Refused("Dosya yarım kalmış veya bozuk.");
++                        os.write(buf, 0, r);
++                        left -= r;
++                    }
++                }
++                skip(in, padded(size) - size, buf);
++                if ((number(h, 100, 8) & 0111) != 0) out.setExecutable(true, false);
++                out.setLastModified(number(h, 136, 12) * 1000L);
++            } else {
++                skip(in, padded(size), buf);
++            }
++        }
++        if (entries == 0) throw new Refused("Paket boş veya bozuk.");
++        for (String[] l : hardlinks) {
++            File from = new File(root, l[1]);
++            if (!from.isFile()) continue;
++            File to = new File(root, l[0]);
++            mkdirs(to.getParentFile());
++            Files.copy(from.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING);
++            if (from.canExecute()) to.setExecutable(true, false);
++        }
++        for (String[] l : symlinks) {
++            requireRealParents(root, l[0]);
++            if (!staysInside(l[0], l[1])) throw new Refused("Paket güvenli olmayan bir bağlantı içeriyor.");
++            File at = new File(root, l[0]);
++            mkdirs(at.getParentFile());
++            Files.deleteIfExists(at.toPath());
++            Files.createSymbolicLink(at.toPath(), Paths.get(l[1]));
++        }
++    }
++
++    /** The Winlator prefix template is large and GameHub builds its own prefix. */
++    private static boolean isPrefixArchive(String rel) {
++        return rel.indexOf('/') == rel.lastIndexOf('/')
++                && (rel.endsWith(".txz") || rel.endsWith(".tzst") || rel.endsWith(".tar.xz"));
++    }
++
++    /** Relative path with "." and empty segments removed; null if it could escape. */
++    private static String safe(String path) {
++        if (path == null || path.startsWith("/") || path.indexOf('\0') >= 0) return null;
++        StringBuilder b = new StringBuilder();
++        for (String s : path.split("/")) {
++            if (s.isEmpty() || s.equals(".")) continue;
++            if (s.equals("..")) return null;
++            if (b.length() > 0) b.append('/');
++            b.append(s);
++        }
++        return b.toString();
++    }
++
++    private static void requireRealParents(File root, String rel) throws Refused {
++        File p = root;
++        String[] parts = rel.split("/");
++        for (int i = 0; i < parts.length - 1; i++) {
++            p = new File(p, parts[i]);
++            if (Files.isSymbolicLink(p.toPath())) {
++                throw new Refused("Paket güvenli olmayan bir bağlantı içeriyor.");
++            }
++        }
++    }
++
++    /**
++     * Whether a symlink at {@code rel} can never leave the root: relative, ".."
++     * only at the start, and no more of them than the link is deep.
++     */
++    static boolean staysInside(String rel, String target) {
++        if (target == null || target.isEmpty() || target.startsWith("/")) return false;
++        int depth = rel.split("/").length - 1;
++        int up = 0;
++        boolean named = false;
++        for (String s : target.split("/")) {
++            if (s.isEmpty() || s.equals(".")) continue;
++            if (s.equals("..")) {
++                if (named || ++up > depth) return false;
++            } else {
++                named = true;
++            }
++        }
++        return true;
++    }
++
++    // ── Package checks ────────────────────────────────────────────────────
++
++    private static final class Layout {
++        File root;
++        File bin;
++        File lib;
++    }
++
++    private static Layout layout(File staging) throws IOException {
++        File root = staging;
++        if (!looksLikeRoot(root)) {
++            File[] kids = root.listFiles();
++            if (kids != null && kids.length == 1 && isRealDir(kids[0])) root = kids[0];
++        }
++        String binPath = "bin";
++        String libPath = "lib";
++        File profile = new File(root, "profile.json");
++        if (profile.isFile() && profile.length() < (1 << 20)) {
++            Object json;
++            try {
++                json = parseJson(readText(profile));
++            } catch (IOException e) {
++                throw new Refused("Paketteki profile.json okunamadı.");
++            }
++            if (json instanceof Map) {
++                Map<?, ?> m = (Map<?, ?>) json;
++                Object type = m.get("type");
++                if (type instanceof String && !((String) type).equalsIgnoreCase("Wine")
++                        && !((String) type).equalsIgnoreCase("Proton")) {
++                    throw new Refused("Bu dosya Wine/Proton paketi değil (türü: " + type + "). "
++                            + "Onu \"+ Inject\" ile ekle.");
++                }
++                Object wine = m.get("wine") != null ? m.get("wine") : m.get("proton");
++                if (wine instanceof Map) {
++                    Object b = ((Map<?, ?>) wine).get("binPath");
++                    Object l = ((Map<?, ?>) wine).get("libPath");
++                    if (b instanceof String) binPath = safe((String) b);
++                    if (l instanceof String) libPath = safe((String) l);
++                }
++            }
++        }
++        Layout out = new Layout();
++        out.root = root;
++        if (new File(root, "arm64-v8a/bin").isDirectory()) { // GameHub's own layout
++            binPath = "arm64-v8a/bin";
++            libPath = "arm64-v8a/lib";
++        }
++        if (binPath == null || libPath == null || binPath.isEmpty() || libPath.isEmpty()) {
++            throw new Refused("Paketteki profile.json geçersiz.");
++        }
++        out.bin = new File(root, binPath);
++        out.lib = new File(root, libPath);
++        if (!isRealDir(out.bin) || !isRealDir(out.lib)) {
++            throw new Refused("Pakette bin/ ve lib/ klasörleri yok; bu bir Wine/Proton paketi değil.");
++        }
++        return out;
++    }
++
++    private static boolean looksLikeRoot(File d) {
++        return new File(d, "profile.json").isFile() || isRealDir(new File(d, "bin"))
++                || isRealDir(new File(d, "arm64-v8a"));
++    }
++
++    private static void check(Layout l) throws IOException {
++        File ntdll = new File(l.lib, "wine/aarch64-windows/ntdll.dll");
++        if (!ntdll.isFile() || ntdll.length() == 0) {
++            if (new File(l.lib, "wine/x86_64-windows").isDirectory()) {
++                throw new Refused("Bu paket x86_64 (Box64) için hazırlanmış. "
++                        + "GameHub yalnızca arm64ec Proton çalıştırır.");
++            }
++            throw new Refused("Pakette aarch64-windows/ntdll.dll yok; arm64ec Proton gerekli.");
++        }
++        File server = new File(l.bin, "wineserver");
++        File wine = new File(l.bin, "wine");
++        if (!server.isFile() || server.length() == 0 || !wine.isFile() || wine.length() == 0) {
++            throw new Refused("Pakette wine veya wineserver dosyası yok.");
++        }
++        if (!"/system/bin/linker64".equals(elfInterpreter(server))) {
++            throw new Refused("Bu Proton Android (bionic, arm64) için derlenmemiş; çalışmaz.");
++        }
++    }
++
++    /** PT_INTERP of a 64-bit AArch64 ELF, or null for anything else. */
++    private static String elfInterpreter(File f) throws IOException {
++        try (RandomAccessFile r = new RandomAccessFile(f, "r")) {
++            byte[] e = new byte[64];
++            if (r.length() < 64) return null;
++            r.readFully(e);
++            if (e[0] != 0x7F || e[1] != 'E' || e[2] != 'L' || e[3] != 'F' || e[4] != 2) return null;
++            if (le(e, 18, 2) != 183) return null;
++            long phoff = le(e, 32, 8);
++            int phentsize = (int) le(e, 54, 2);
++            int phnum = (int) le(e, 56, 2);
++            byte[] p = new byte[56];
++            for (int i = 0; i < phnum && phentsize >= 56; i++) {
++                r.seek(phoff + (long) i * phentsize);
++                r.readFully(p);
++                if (le(p, 0, 4) != 3) continue;
++                int len = (int) le(p, 32, 8);
++                if (len <= 0 || len > 4096) return null;
++                byte[] s = new byte[len];
++                r.seek(le(p, 8, 8));
++                r.readFully(s);
++                return cString(s, 0, len);
++            }
++            return null;
++        }
++    }
++
++    private static long le(byte[] b, int off, int len) {
++        long v = 0;
++        for (int i = len - 1; i >= 0; i--) v = (v << 8) | (b[off + i] & 0xFF);
++        return v;
++    }
++
++    // ── Assembling GameHub's layout ───────────────────────────────────────
++
++    private static void assemble(Layout l, File donor, File filesDir, File fresh,
++            List<String> warnings) throws IOException {
++        File abi = new File(fresh, "arm64-v8a");
++        mkdirs(abi);
++        File bin = new File(abi, "bin");
++        File lib = new File(abi, "lib");
++        move(l.bin, bin);
++        move(l.lib, lib);
++        File share = new File(l.root, "share");
++        if (isRealDir(share)) move(share, new File(fresh, "share"));
++        verifyLinks(fresh);
++
++        File donorLib = new File(donor, "arm64-v8a/lib");
++        File[] extras = donorLib.listFiles();
++        if (extras != null) {
++            for (File f : extras) {
++                if (!f.getName().equals("wine")) copyMissing(f, new File(lib, f.getName()));
++            }
++        }
++        for (String rel : GAMEHUB_WINE_FILES) {
++            File from = new File(donorLib, "wine/" + rel);
++            File to = new File(lib, "wine/" + rel);
++            if (exists(from) && to.getParentFile().isDirectory()) copyMissing(from, to);
++        }
++        File certs = new File(donor, "share/wine/certs");
++        if (certs.isDirectory() && new File(fresh, "share/wine").isDirectory()) {
++            copyMissing(certs, new File(fresh, "share/wine/certs"));
++        }
++        File meta = new File(donor, INSTALL_META);
++        if (meta.isFile()) copyMissing(meta, new File(fresh, INSTALL_META));
++
++        // Winlator builds link winex11 against a SysV shm library that GameHub
++        // ships under another name (same shmget/shmat API).
++        File sysvshm = new File(lib, SYSVSHM);
++        if (!exists(sysvshm) && anyNeeds(new File(lib, "wine/aarch64-unix"), SYSVSHM)) {
++            File inImage = new File(filesDir, "usr/lib/" + SHMEM);
++            if (new File(lib, SHMEM).isFile()) {
++                Files.createSymbolicLink(sysvshm.toPath(), Paths.get(SHMEM));
++            } else if (inImage.isFile()) {
++                Files.copy(inImage.toPath(), sysvshm.toPath());
++            } else {
++                warnings.add(SHMEM + " bulunamadı; görüntü açılmayabilir.");
++            }
++        }
++
++        File[] programs = bin.listFiles();
++        if (programs != null) {
++            for (File f : programs) {
++                if (f.isFile()) f.setExecutable(true, false);
++            }
++        }
++        File server = new File(bin, "wineserver");
++        File wine = new File(bin, "wine");
++        if (!server.isFile() || !wine.isFile() || !server.canExecute() || !wine.canExecute()) {
++            throw new Refused("Paketteki wine dosyaları çalıştırılabilir hale getirilemedi.");
++        }
++    }
++
++    /** Moving folders changes depths, so check the finished tree once more. */
++    private static void verifyLinks(File root) throws IOException {
++        final Path base = root.toPath();
++        Files.walkFileTree(base, new SimpleFileVisitor<Path>() {
++            @Override
++            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
++                if (attrs.isSymbolicLink() && !staysInside(base.relativize(file).toString(),
++                        Files.readSymbolicLink(file).toString())) {
++                    throw new Refused("Paket güvenli olmayan bir bağlantı içeriyor.");
++                }
++                return FileVisitResult.CONTINUE;
++            }
++        });
++    }
++
++    private static boolean anyNeeds(File dir, String library) throws IOException {
++        File[] files = dir.listFiles();
++        if (files == null) return false;
++        byte[] needle = library.getBytes(StandardCharsets.US_ASCII);
++        for (File f : files) {
++            if (!f.getName().endsWith(".so") || !f.isFile() || f.length() > (64 << 20)) continue;
++            byte[] data = Files.readAllBytes(f.toPath());
++            for (int i = 0; i + needle.length <= data.length; i++) {
++                int j = 0;
++                while (j < needle.length && data[i + j] == needle[j]) j++;
++                if (j == needle.length) return true;
++            }
++        }
++        return false;
++    }
++
++    /** Copies what {@code to} does not have yet; symlinks stay symlinks. */
++    private static void copyMissing(File from, File to) throws IOException {
++        if (Files.isSymbolicLink(from.toPath())) {
++            if (!exists(to)) Files.createSymbolicLink(to.toPath(), Files.readSymbolicLink(from.toPath()));
++        } else if (from.isDirectory()) {
++            if (!exists(to)) mkdirs(to);
++            if (!isRealDir(to)) return;
++            File[] kids = from.listFiles();
++            if (kids != null) {
++                for (File k : kids) copyMissing(k, new File(to, k.getName()));
++            }
++        } else if (!exists(to)) {
++            Files.copy(from.toPath(), to.toPath());
++            if (from.canExecute()) to.setExecutable(true, false);
++            to.setLastModified(from.lastModified());
++        }
++    }
++
++    // ── File helpers ──────────────────────────────────────────────────────
++
++    private static File work(File filesDir, String kind, String name) {
++        return new File(filesDir, WORK + "/" + kind + "/" + name);
++    }
++
++    private static void requirePlainName(String name) throws Refused {
++        if (name == null || name.isEmpty() || name.contains("/") || name.equals(".") || name.equals("..")) {
++            throw new Refused("Geçersiz Proton adı.");
++        }
++    }
++
++    private static boolean exists(File f) {
++        return Files.exists(f.toPath(), LinkOption.NOFOLLOW_LINKS);
++    }
++
++    private static boolean isRealDir(File f) {
++        return Files.isDirectory(f.toPath(), LinkOption.NOFOLLOW_LINKS);
++    }
++
++    private static boolean inside(File root, File f) {
++        try {
++            return f.getCanonicalPath().startsWith(root.getCanonicalPath() + File.separator);
++        } catch (IOException e) {
++            return false;
++        }
++    }
++
++    private static void mkdirs(File d) throws IOException {
++        Files.createDirectories(d.toPath());
++    }
++
++    /** Rename within filesDir. */
++    private static void move(File from, File to) throws IOException {
++        mkdirs(to.getParentFile());
++        Files.move(from.toPath(), to.toPath(), StandardCopyOption.ATOMIC_MOVE);
++    }
++
++    /** Recursive delete that never follows symlinks (prefixes link to shared storage). */
++    private static void delete(File f) throws IOException {
++        if (!exists(f)) return;
++        Files.walkFileTree(f.toPath(), new SimpleFileVisitor<Path>() {
++            @Override
++            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
++                Files.delete(file);
++                return FileVisitResult.CONTINUE;
++            }
++
++            @Override
++            public FileVisitResult postVisitDirectory(Path dir, IOException error) throws IOException {
++                if (error != null) throw error;
++                Files.delete(dir);
++                return FileVisitResult.CONTINUE;
++            }
++        });
++    }
++
++    private static String readText(File f) throws IOException {
++        return new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
++    }
++
++    private static void writeText(File f, String text) throws IOException {
++        mkdirs(f.getParentFile());
++        Files.write(f.toPath(), text.getBytes(StandardCharsets.UTF_8));
++    }
++
++    // ── Stream helpers ────────────────────────────────────────────────────
++
++    private static final class Counting extends FilterInputStream {
++        private final Progress progress;
++        private long count;
++
++        Counting(InputStream in, Progress progress) {
++            super(in);
++            this.progress = progress;
++        }
++
++        @Override
++        public int read() throws IOException {
++            int b = super.read();
++            if (b >= 0) progress.read(++count);
++            return b;
++        }
++
++        @Override
++        public int read(byte[] b, int off, int len) throws IOException {
++            int n = super.read(b, off, len);
++            if (n > 0) progress.read(count += n);
++            return n;
++        }
++
++        @Override
++        public boolean markSupported() {
++            return false;
++        }
++    }
++
++    private static int fill(InputStream in, byte[] b, int len) throws IOException {
++        int n = 0;
++        while (n < len) {
++            int r = in.read(b, n, len - n);
++            if (r < 0) break;
++            n += r;
++        }
++        return n;
++    }
++
++    private static void skip(InputStream in, long n, byte[] buf) throws IOException {
++        while (n > 0) {
++            int r = in.read(buf, 0, (int) Math.min(buf.length, n));
++            if (r < 0) throw new Refused("Dosya yarım kalmış veya bozuk.");
++            n -= r;
++        }
++    }
++
++    private static long padded(long size) {
++        return (size + 511) / 512 * 512;
++    }
++
++    private static byte[] small(InputStream in, long size) throws IOException {
++        if (size < 0 || size > (1 << 20)) throw new Refused("Dosya bozuk.");
++        byte[] data = new byte[(int) padded(size)];
++        if (fill(in, data, data.length) < data.length) throw new Refused("Dosya yarım kalmış veya bozuk.");
++        return Arrays.copyOf(data, (int) size);
++    }
++
++    private static boolean allZero(byte[] b) {
++        for (byte x : b) if (x != 0) return false;
++        return true;
++    }
++
++    private static long number(byte[] h, int off, int len) throws Refused {
++        if ((h[off] & 0x80) != 0) { // GNU base-256
++            long v = h[off] & 0x7F;
++            for (int i = 1; i < len; i++) v = (v << 8) | (h[off + i] & 0xFF);
++            return v;
++        }
++        long v = 0;
++        for (int i = off; i < off + len; i++) {
++            byte c = h[i];
++            if (c == 0) break;
++            if (c == ' ') continue;
++            if (c < '0' || c > '7') throw new Refused("Dosya bozuk veya tar arşivi değil.");
++            v = v * 8 + (c - '0');
++        }
++        return v;
++    }
++
++    private static String cString(byte[] b, int off, int max) {
++        int n = 0;
++        while (n < max && b[off + n] != 0) n++;
++        return new String(b, off, n, StandardCharsets.UTF_8);
++    }
++
++    /** pax records: "<len> <key>=<value>\n", len counting bytes. */
++    private static Map<String, String> paxRecords(byte[] data) throws Refused {
++        Map<String, String> out = new LinkedHashMap<>();
++        int i = 0;
++        while (i < data.length) {
++            int sp = i;
++            while (sp < data.length && data[sp] != ' ') sp++;
++            if (sp >= data.length) break;
++            int len;
++            try {
++                len = Integer.parseInt(new String(data, i, sp - i, StandardCharsets.US_ASCII));
++            } catch (NumberFormatException e) {
++                throw new Refused("Dosya bozuk.");
++            }
++            if (len <= sp - i + 1 || i + len > data.length) throw new Refused("Dosya bozuk.");
++            String record = new String(data, sp + 1, i + len - sp - 2, StandardCharsets.UTF_8);
++            int eq = record.indexOf('=');
++            if (eq > 0) out.put(record.substring(0, eq), record.substring(eq + 1));
++            i += len;
++        }
++        return out;
++    }
++
++    // ── JSON (org.json is Android-only) ───────────────────────────────────
++
++    static String quote(String s) {
++        StringBuilder b = new StringBuilder("\"");
++        for (int i = 0; i < s.length(); i++) {
++            char c = s.charAt(i);
++            if (c == '"' || c == '\\') b.append('\\').append(c);
++            else if (c < 0x20) b.append(String.format(java.util.Locale.ROOT, "\\u%04x", (int) c));
++            else b.append(c);
++        }
++        return b.append('"').toString();
++    }
++
++    static Object parseJson(String text) throws IOException {
++        int[] at = {0};
++        try {
++            if (text.startsWith("\uFEFF")) at[0] = 1;
++            return value(text, at, 0);
++        } catch (IndexOutOfBoundsException | NumberFormatException e) {
++            throw new IOException("bad JSON");
++        }
++    }
++
++    private static Object value(String t, int[] at, int depth) throws IOException {
++        if (depth > 32) throw new IOException("bad JSON");
++        char c = next(t, at);
++        if (c == '{') {
++            Map<String, Object> m = new LinkedHashMap<>();
++            if (next(t, at) == '}') return m;
++            at[0]--;
++            while (true) {
++                if (next(t, at) != '"') throw new IOException("bad JSON");
++                String key = string(t, at);
++                if (next(t, at) != ':') throw new IOException("bad JSON");
++                m.put(key, value(t, at, depth + 1));
++                char d = next(t, at);
++                if (d == '}') return m;
++                if (d != ',') throw new IOException("bad JSON");
++            }
++        }
++        if (c == '[') {
++            List<Object> l = new ArrayList<>();
++            if (next(t, at) == ']') return l;
++            at[0]--;
++            while (true) {
++                l.add(value(t, at, depth + 1));
++                char d = next(t, at);
++                if (d == ']') return l;
++                if (d != ',') throw new IOException("bad JSON");
++            }
++        }
++        if (c == '"') return string(t, at);
++        int start = at[0] - 1;
++        while (at[0] < t.length() && ",]} \t\r\n".indexOf(t.charAt(at[0])) < 0) at[0]++;
++        String word = t.substring(start, at[0]);
++        if (word.equals("null")) return null;
++        if (word.equals("true")) return Boolean.TRUE;
++        if (word.equals("false")) return Boolean.FALSE;
++        return Double.valueOf(word);
++    }
++
++    private static char next(String t, int[] at) {
++        while (Character.isWhitespace(t.charAt(at[0]))) at[0]++;
++        return t.charAt(at[0]++);
++    }
++
++    private static String string(String t, int[] at) throws IOException {
++        StringBuilder b = new StringBuilder();
++        while (true) {
++            char c = t.charAt(at[0]++);
++            if (c == '"') return b.toString();
++            if (c != '\\') {
++                b.append(c);
++                continue;
++            }
++            char e = t.charAt(at[0]++);
++            switch (e) {
++                case 'n': b.append('\n'); break;
++                case 't': b.append('\t'); break;
++                case 'r': b.append('\r'); break;
++                case 'b': b.append('\b'); break;
++                case 'f': b.append('\f'); break;
++                case 'u':
++                    b.append((char) Integer.parseInt(t.substring(at[0], at[0] + 4), 16));
++                    at[0] += 4;
++                    break;
++                default: b.append(e);
++            }
++        }
++    }
++}
+diff --git a/extensions/gamehub/src/main/java/app/revanced/extension/gamehub/components/ComponentManagerActivity.java b/extensions/gamehub/src/main/java/app/revanced/extension/gamehub/components/ComponentManagerActivity.java
+index 1e4b3d5..2433a26 100644
+--- a/extensions/gamehub/src/main/java/app/revanced/extension/gamehub/components/ComponentManagerActivity.java
++++ b/extensions/gamehub/src/main/java/app/revanced/extension/gamehub/components/ComponentManagerActivity.java
+@@ -105,6 +105,13 @@ public class ComponentManagerActivity extends Activity {
+         header.addView(inject, BhComponentUi.lp(dp(100), dp(40)));
+         root.addView(header, BhComponentUi.lp(-1, -2));
+ 
++        // Wine/Proton is not an injectable component type; it has its own screen.
++        Button proton = BhComponentUi.button(this, "Proton / Wine (WCP) yükle", BhComponentUi.ACCENT);
++        proton.setOnClickListener(v -> openProton());
++        LinearLayout.LayoutParams plp = BhComponentUi.lp(-1, dp(44));
++        plp.setMargins(dp(12), dp(8), dp(12), 0);
++        root.addView(proton, plp);
++
+         ScrollView scroll = new ScrollView(this);
+         listContainer = BhComponentUi.column(this);
+         listContainer.setPadding(dp(12), dp(4), dp(12), dp(24));
+@@ -115,6 +122,15 @@ public class ComponentManagerActivity extends Activity {
+         BhComponentUi.applySystemBarInsets(root, header);
+     }
+ 
++    private void openProton() {
++        try {
++            startActivity(new Intent(this, ProtonWcpActivity.class));
++        } catch (Throwable t) {
++            Log.w(TAG, "Proton screen launch failed", t);
++            Toast.makeText(this, "Proton screen unavailable", Toast.LENGTH_SHORT).show();
++        }
++    }
++
+     private void openPicker() {
+         try {
+             startActivityForResult(new Intent(this, ComponentPickerActivity.class), REQ_PICK);
+diff --git a/extensions/gamehub/src/main/java/app/revanced/extension/gamehub/components/ProtonWcpActivity.java b/extensions/gamehub/src/main/java/app/revanced/extension/gamehub/components/ProtonWcpActivity.java
+new file mode 100644
+index 0000000..6428b6d
+--- /dev/null
++++ b/extensions/gamehub/src/main/java/app/revanced/extension/gamehub/components/ProtonWcpActivity.java
+@@ -0,0 +1,394 @@
++package app.revanced.extension.gamehub.components;
++
++import android.app.Activity;
++import android.app.AlertDialog;
++import android.content.ClipData;
++import android.content.ClipboardManager;
++import android.content.Context;
++import android.content.Intent;
++import android.database.Cursor;
++import android.net.Uri;
++import android.os.Bundle;
++import android.os.Handler;
++import android.os.Looper;
++import android.provider.OpenableColumns;
++import android.text.TextUtils;
++import android.util.Log;
++import android.view.WindowManager;
++import android.widget.Button;
++import android.widget.LinearLayout;
++import android.widget.ScrollView;
++import android.widget.TextView;
++import android.widget.Toast;
++
++import java.io.IOException;
++import java.io.InputStream;
++import java.util.List;
++
++/**
++ * Lets the user put any Proton {@code .wcp} on the phone in place of an
++ * installed GameHub Proton, and take it back out. The file work is in
++ * {@link BhProtonSwap}. Opened from the Component Manager.
++ *
++ * <p>The file is chosen with the system picker, so no storage permission is
++ * needed and it may live anywhere (Downloads, SD card, cloud drive).
++ */
++public class ProtonWcpActivity extends Activity {
++
++    private static final String TAG = "BhProtonWcp";
++    private static final int REQ_FILE = 4102;
++
++    // The job outlives an activity instance, so its state is static.
++    private static final Handler UI = new Handler(Looper.getMainLooper());
++    private static boolean busy;
++    private static String status = "";
++    private static AlertDialog result;
++    private static String resultTitle;
++    private static String resultText;
++    private static ProtonWcpActivity visible;
++
++    private LinearLayout listContainer;
++    private AlertDialog progressDialog;
++
++    @Override
++    protected void onCreate(Bundle savedInstanceState) {
++        super.onCreate(savedInstanceState);
++        buildUi();
++    }
++
++    @Override
++    protected void onResume() {
++        super.onResume();
++        visible = this;
++        render();
++    }
++
++    @Override
++    protected void onPause() {
++        if (visible == this) visible = null;
++        super.onPause();
++    }
++
++    @Override
++    protected void onDestroy() {
++        if (progressDialog != null) progressDialog.dismiss();
++        progressDialog = null;
++        if (result != null && result.getOwnerActivity() == this) {
++            result.dismiss();
++            result = null;
++        }
++        super.onDestroy();
++    }
++
++    private void buildUi() {
++        LinearLayout root = BhComponentUi.column(this);
++        root.setBackgroundColor(BhComponentUi.BG);
++
++        LinearLayout header = BhComponentUi.column(this);
++        header.setBackgroundColor(BhComponentUi.HEADER);
++        header.setPadding(dp(12), dp(10), dp(12), dp(10));
++        header.addView(BhComponentUi.text(this, "Proton / Wine (WCP)", 16f, BhComponentUi.TEXT, true));
++        header.addView(BhComponentUi.text(this,
++                "Kurulu bir Proton'un yerine telefonundaki .wcp dosyasını koyar.",
++                11f, 0xFF8888AA, false));
++        root.addView(header, BhComponentUi.lp(-1, -2));
++
++        ScrollView scroll = new ScrollView(this);
++        listContainer = BhComponentUi.column(this);
++        listContainer.setPadding(dp(12), dp(10), dp(12), dp(24));
++        scroll.addView(listContainer);
++        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1f));
++
++        setContentView(root);
++        BhComponentUi.applySystemBarInsets(root, header);
++    }
++
++    /** Shows the running job, its outcome, or the list. */
++    private void render() {
++        if (busy) {
++            showProgress();
++            return;
++        }
++        if (progressDialog != null) {
++            progressDialog.dismiss();
++            progressDialog = null;
++        }
++        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
++        rebuild();
++        if (resultTitle != null) {
++            result = new AlertDialog.Builder(this)
++                    .setTitle(resultTitle)
++                    .setMessage(resultText)
++                    .setPositiveButton(android.R.string.ok, null)
++                    .create();
++            result.setOwnerActivity(this);
++            result.show();
++            resultTitle = null;
++            resultText = null;
++        }
++    }
++
++    private void showProgress() {
++        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
++        if (progressDialog == null) {
++            progressDialog = new AlertDialog.Builder(this)
++                    .setTitle("Lütfen bekle")
++                    .setMessage(status)
++                    .setCancelable(false)
++                    .create();
++            progressDialog.show();
++        } else {
++            progressDialog.setMessage(status);
++        }
++    }
++
++    // ── List ──────────────────────────────────────────────────────────────
++
++    private void rebuild() {
++        listContainer.removeAllViews();
++        List<BhProtonSwap.Install> installs = BhProtonSwap.list(getFilesDir());
++
++        // Always offered, whether or not a Proton was found.
++        Button pick = BhComponentUi.button(this, "Telefondan .wcp dosyası seç", BhComponentUi.ACCENT);
++        pick.setOnClickListener(v -> openPicker());
++        listContainer.addView(pick, BhComponentUi.lp(-1, dp(48)));
++
++        List<String> waiting = BhProtonSwap.downloadedOnly(getFilesDir());
++        if (!waiting.isEmpty()) {
++            notice("İndirilmiş ama henüz kurulmamış", TextUtils.join("\n", waiting)
++                    + "\n\nGameHub bunu ilk oyun açılışında kurar. O Proton'u bir oyunda seç, "
++                    + "oyunu bir kez başlat, sonra bu ekrana dön.");
++        }
++        if (installs.isEmpty()) {
++            notice("Kurulu Proton bulunamadı",
++                    "Seçtiğin .wcp, kurulu bir Proton'un yerine konur. Bu uygulamada bir oyunu "
++                            + "Proton ile bir kez başlat. Başka bir GameHub/BannerHub uygulamasına "
++                            + "inen Proton'lar buradan görünmez.\n\nYine görünmüyorsa aşağıdaki "
++                            + "tanı raporunu kopyalayıp gönder.");
++        } else {
++            notice("Nasıl çalışır?",
++                    "Dosyanı seç, sonra hangi Proton'un yerine konacağını seç. GameHub'da adı aynı "
++                            + "görünür ama senin dosyan çalışır. Yalnızca arm64ec (bionic) Proton "
++                            + "çalışır. İşlemden önce açık oyunu kapat.");
++            for (BhProtonSwap.Install install : installs) {
++                listContainer.addView(card(install), BhComponentUi.cardLp(this));
++            }
++        }
++
++        Button report = BhComponentUi.button(this, "Tanı raporu", BhComponentUi.NEUTRAL_BTN);
++        report.setOnClickListener(v -> showReport());
++        LinearLayout.LayoutParams lp = BhComponentUi.lp(-1, dp(44));
++        lp.topMargin = dp(8);
++        listContainer.addView(report, lp);
++    }
++
++    private void notice(String title, String text) {
++        listContainer.addView(BhComponentUi.notice(this, title, text, null, null),
++                BhComponentUi.cardLp(this));
++    }
++
++    private void showReport() {
++        final String text = "Paket: " + getPackageName() + "\n"
++                + BhProtonSwap.report(getFilesDir());
++        new AlertDialog.Builder(this)
++                .setTitle("Tanı raporu")
++                .setMessage(text)
++                .setPositiveButton("Kopyala", (d, w) -> {
++                    ClipboardManager clip = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
++                    if (clip == null) return;
++                    clip.setPrimaryClip(ClipData.newPlainText("Proton raporu", text));
++                    Toast.makeText(this, "Kopyalandı", Toast.LENGTH_SHORT).show();
++                })
++                .setNegativeButton(android.R.string.cancel, null)
++                .show();
++    }
++
++    private LinearLayout card(final BhProtonSwap.Install install) {
++        LinearLayout card = BhComponentUi.card(this);
++        card.addView(BhComponentUi.text(this, BhProtonSwap.displayName(install.name), 14f,
++                BhComponentUi.TEXT, true));
++        TextView state = BhComponentUi.text(this,
++                install.wcp == null ? "Orijinal GameHub dosyaları" : "Yüklü WCP: " + install.wcp,
++                12f, install.wcp == null ? BhComponentUi.MUTED : BhComponentUi.AMBER, false);
++        card.addView(state);
++
++        if (install.canRestore) {
++            Button restore = BhComponentUi.button(this, "Orijinali geri yükle", BhComponentUi.NEUTRAL_BTN);
++            restore.setOnClickListener(v -> confirmRestore(install.name));
++            LinearLayout.LayoutParams rlp = BhComponentUi.lp(-1, dp(44));
++            rlp.topMargin = dp(8);
++            card.addView(restore, rlp);
++        }
++        return card;
++    }
++
++    // ── Actions ───────────────────────────────────────────────────────────
++
++    private void openPicker() {
++        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
++        i.addCategory(Intent.CATEGORY_OPENABLE);
++        i.setType("*/*"); // .wcp has no MIME type
++        try {
++            startActivityForResult(i, REQ_FILE);
++        } catch (Throwable t) {
++            Log.w(TAG, "file picker unavailable", t);
++            Toast.makeText(this, "Dosya seçici açılamadı", Toast.LENGTH_LONG).show();
++        }
++    }
++
++    @Override
++    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
++        super.onActivityResult(requestCode, resultCode, data);
++        if (requestCode != REQ_FILE || resultCode != RESULT_OK || data == null) return;
++        final Uri uri = data.getData();
++        if (uri == null || busy) return;
++
++        String fileName = "secilen.wcp";
++        long size = 0;
++        try (Cursor c = getContentResolver().query(uri,
++                new String[]{OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE}, null, null, null)) {
++            if (c != null && c.moveToFirst()) {
++                if (!c.isNull(0)) fileName = c.getString(0);
++                if (!c.isNull(1)) size = c.getLong(1);
++            }
++        } catch (Throwable t) {
++            Log.w(TAG, "no file details", t);
++        }
++        chooseTarget(uri, fileName, size);
++    }
++
++    private void chooseTarget(Uri uri, String fileName, long total) {
++        final List<BhProtonSwap.Install> installs = BhProtonSwap.list(getFilesDir());
++        if (installs.isEmpty()) {
++            new AlertDialog.Builder(this)
++                    .setTitle("Yerine konacak Proton yok")
++                    .setMessage(fileName + " seçildi, ama bu uygulamada kurulu bir Proton "
++                            + "bulunamadı. Bir oyunu Proton ile bir kez başlatıp tekrar dene.")
++                    .setPositiveButton("Tanı raporu", (d, w) -> showReport())
++                    .setNegativeButton(android.R.string.cancel, null)
++                    .show();
++            return;
++        }
++        CharSequence[] names = new CharSequence[installs.size()];
++        for (int i = 0; i < names.length; i++) {
++            names[i] = BhProtonSwap.displayName(installs.get(i).name);
++        }
++        new AlertDialog.Builder(this)
++                .setTitle("Hangi Proton'un yerine?")
++                .setItems(names, (d, i) -> confirmInstall(installs.get(i).name, uri, fileName, total))
++                .setNegativeButton(android.R.string.cancel, null)
++                .show();
++    }
++
++    private void confirmInstall(String name, Uri uri, String shown, long total) {
++        new AlertDialog.Builder(this)
++                .setTitle("WCP yüklensin mi?")
++                .setMessage(shown + (total > 0 ? " (" + BhComponentUi.humanSize(total) + ")" : "")
++                        + "\n\n" + BhProtonSwap.displayName(name)
++                        + " yerine kurulacak. Bu Proton'u kullanan oyunların "
++                        + "Windows ortamı bir sonraki açılışta yeniden kurulur.")
++                .setPositiveButton("Yükle", (d, w) -> install(name, uri, shown, total))
++                .setNegativeButton(android.R.string.cancel, null)
++                .show();
++    }
++
++    private void install(String name, Uri uri, String fileName, long total) {
++        final Context app = getApplicationContext();
++        run(app, "Proton hazır", () -> {
++            final String[] step = {"Dosya okunuyor…"};
++            final long[] last = {0};
++            BhProtonSwap.Progress progress = new BhProtonSwap.Progress() {
++                @Override
++                public void step(String message) {
++                    step[0] = message;
++                    post(message);
++                }
++
++                @Override
++                public void read(long bytes) {
++                    long now = System.currentTimeMillis();
++                    if (total <= 0 || now - last[0] < 500 || bytes >= total) return;
++                    last[0] = now;
++                    post(step[0] + " %" + (bytes * 100 / total));
++                }
++            };
++            List<String> warnings;
++            try (InputStream in = app.getContentResolver().openInputStream(uri)) {
++                if (in == null) throw new IOException("Dosya açılamadı");
++                warnings = BhProtonSwap.install(app.getFilesDir(), name, in, fileName, progress);
++            }
++            StringBuilder msg = new StringBuilder(fileName)
++                    .append(" yüklendi. Oyunu açabilirsin; ilk açılış normalden uzun sürebilir. "
++                            + "Açılmazsa bu ekrandan orijinali geri yükle.");
++            for (String warning : warnings) msg.append("\n\n").append(warning);
++            return msg.toString();
++        });
++    }
++
++    private void confirmRestore(String name) {
++        new AlertDialog.Builder(this)
++                .setTitle("Orijinal geri yüklensin mi?")
++                .setMessage(BhProtonSwap.displayName(name) + " GameHub'ın kendi dosyalarına dönecek.")
++                .setPositiveButton("Geri yükle", (d, w) -> {
++                    final Context app = getApplicationContext();
++                    run(app, "Geri yüklendi", () -> {
++                        BhProtonSwap.restore(app.getFilesDir(), name);
++                        return BhProtonSwap.displayName(name) + " orijinal haline döndü.";
++                    });
++                })
++                .setNegativeButton(android.R.string.cancel, null)
++                .show();
++    }
++
++    // ── Background job ────────────────────────────────────────────────────
++
++    private interface Job {
++        String run() throws Exception;
++    }
++
++    private void run(Context app, String doneTitle, Job job) {
++        if (busy) return;
++        busy = true;
++        status = "Hazırlanıyor…";
++        // The plugin must not be using the files while they move.
++        BhInjectedRegistry.reloadPcEngine(app);
++        showProgress();
++        new Thread(() -> {
++            String title;
++            String text;
++            try {
++                text = job.run();
++                title = doneTitle;
++            } catch (BhProtonSwap.Refused e) {
++                title = "Olmadı";
++                text = e.getMessage();
++            } catch (Throwable t) {
++                Log.w(TAG, "job failed", t);
++                title = "Olmadı";
++                text = "Beklenmeyen hata: " + t;
++            }
++            final String doneHeading = title;
++            final String doneText = text;
++            UI.post(() -> {
++                busy = false;
++                resultTitle = doneHeading;
++                resultText = doneText;
++                BhInjectedRegistry.reloadPcEngine(app);
++                if (visible != null) visible.render();
++                else Toast.makeText(app, doneHeading, Toast.LENGTH_LONG).show();
++            });
++        }, "bh-proton-wcp").start();
++    }
++
++    private static void post(String message) {
++        UI.post(() -> {
++            if (!busy) return;
++            status = message;
++            if (visible != null) visible.showProgress();
++        });
++    }
++
++    private int dp(int v) {
++        return BhComponentUi.dp(this, v);
++    }
++}
+diff --git a/patches/src/main/kotlin/app/revanced/patches/gamehub/components/ComponentManagerManifestPatch.kt b/patches/src/main/kotlin/app/revanced/patches/gamehub/components/ComponentManagerManifestPatch.kt
+index b2aa894..661b441 100644
+--- a/patches/src/main/kotlin/app/revanced/patches/gamehub/components/ComponentManagerManifestPatch.kt
++++ b/patches/src/main/kotlin/app/revanced/patches/gamehub/components/ComponentManagerManifestPatch.kt
+@@ -7,12 +7,14 @@ import app.revanced.util.getNode
+ import org.w3c.dom.Element
+ 
+ // =========================================================================
+-// Component Manager (3.8.1 parity on v6) — registers the three Java activities
++// Component Manager (3.8.1 parity on v6) — registers the Java activities
+ // behind the Banner Tools "Components" tile:
+ //   ComponentManagerActivity  — list / remove injected components, Inject entry
+ //   ComponentPickerActivity   — in-app browser over device storage (.tzst + folders)
+ //   ComponentDownloadActivity — online repos (WCPHub, driver mirrors, Nightlies)
+ //                               → download → inject through the same injector
++//   ProtonWcpActivity         — swap an installed Proton's files for a .wcp picked
++//                               with the system file picker, and restore it
+ // All are internal (exported=false): reached only from the Banner Tools
+ // dialog (BhBannerToolsMenuRowClick → BhComponentsMenu.open) and from each
+ // other (startActivityForResult). Same theme / configChanges / `behind`
+@@ -32,6 +34,7 @@ private val ACTIVITIES = listOf(
+     "$PKG.ComponentManagerActivity",
+     "$PKG.ComponentPickerActivity",
+     "$PKG.ComponentDownloadActivity",
++    "$PKG.ProtonWcpActivity",
+ )
+ 
+ @Suppress("unused")
